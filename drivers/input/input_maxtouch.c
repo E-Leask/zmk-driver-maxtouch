@@ -70,11 +70,13 @@ static void mxt_proc_message(const struct device *dev, const struct mxt_message 
         uint8_t status = msg->data[0];
         bool detect = (status & MXT_T100_DETECT) != 0;
         uint8_t type = (status & MXT_T100_TYPE_MASK) >> 4;
+        uint8_t event = status & MXT_T100_EVENT_MASK;
         uint16_t x_pos = msg->data[1] | (msg->data[2] << 8);
         uint16_t y_pos = msg->data[3] | (msg->data[4] << 8);
 
-        LOG_INF("T100 touch: finger=%d, detect=%d, type=%d, X=%d, Y=%d (status=0x%02x)",
-                finger_idx, detect, type, x_pos, y_pos, status);
+        data->t100_msg_count++;
+        LOG_INF("T100 touch: rpt=%d finger=%d, detect=%d, type=%d, evt=%d, X=%d, Y=%d (status=0x%02x)",
+                msg->report_id, finger_idx, detect, type, event, x_pos, y_pos, status);
 
         if (finger_idx < 5) {
             if (detect) {
@@ -89,14 +91,42 @@ static void mxt_proc_message(const struct device *dev, const struct mxt_message 
                     data->prev_x[finger_idx] = x_pos;
                     data->prev_y[finger_idx] = y_pos;
                     if (dx != 0 || dy != 0) {
-                        input_report_rel(dev, INPUT_REL_X, dx, false, K_NO_WAIT);
-                        input_report_rel(dev, INPUT_REL_Y, dy, true, K_NO_WAIT);
+                        int rx = input_report_rel(dev, INPUT_REL_X, dx, false, K_NO_WAIT);
+                        int ry = input_report_rel(dev, INPUT_REL_Y, dy, true, K_NO_WAIT);
+                        data->rel_emit_count++;
+                        LOG_INF("REL emit #%u: finger=%d dx=%d dy=%d (rx=%d ry=%d)",
+                                data->rel_emit_count, finger_idx, dx, dy, rx, ry);
                     }
                 }
             } else {
                 if (data->finger_active[finger_idx]) {
                     data->finger_active[finger_idx] = false;
-                    LOG_INF("Finger %d UP at (%d, %d)", finger_idx, x_pos, y_pos);
+                    LOG_INF("Finger %d UP at (%d, %d) [totals: t100=%u rel=%u empty_irq=%u]",
+                            finger_idx, x_pos, y_pos,
+                            data->t100_msg_count, data->rel_emit_count, data->empty_irq_count);
+
+                    if (!data->post_touch_diag_done) {
+                        data->post_touch_diag_done = true;
+                        if (data->t51_custom_address) {
+                            uint8_t t51_8 = 0;
+                            if (mxt_seq_read(dev, data->t51_custom_address + 8, &t51_8, 1) == 0) {
+                                LOG_INF("DIAG post-touch T51+8=0x%02x", t51_8);
+                            }
+                        }
+                        if (data->t100_multiple_touch_touchscreen_address) {
+                            struct mxt_touch_multiscreen_t100 t100_now = {0};
+                            uint8_t t100_len = (data->t100_size > 0 && data->t100_size <= sizeof(t100_now))
+                                                   ? data->t100_size
+                                                   : 62;
+                            if (mxt_seq_read(dev, data->t100_multiple_touch_touchscreen_address,
+                                             &t100_now, t100_len) == 0) {
+                                LOG_INF("DIAG post-touch T100: ctrl=0x%02x cfg1=0x%02x tchevt=0x%02x movhysti=%d movhystn=%d",
+                                        t100_now.ctrl, t100_now.cfg1, t100_now.tcheventcfg,
+                                        sys_le16_to_cpu(t100_now.movhysti),
+                                        sys_le16_to_cpu(t100_now.movhystn));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -112,18 +142,22 @@ static void mxt_proc_message(const struct device *dev, const struct mxt_message 
         input_report_abs(dev, INPUT_ABS_Y, y_pos, false, K_FOREVER);
         input_report_key(dev, INPUT_BTN_TOUCH, *last_touch_status, false, K_FOREVER);
     } else {
-        LOG_DBG("Other report: rpt_id=%d [0x%02x 0x%02x]",
-                msg->report_id, msg->data[0], msg->data[1]);
+        LOG_INF("Other report: rpt_id=%d [0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x]",
+                msg->report_id, msg->data[0], msg->data[1], msg->data[2],
+                msg->data[3], msg->data[4], msg->data[5]);
     }
 }
 
 static int mxt_report_data(const struct device *dev) {
     struct mxt_data *data = dev->data;
+    const struct mxt_config *config = dev->config;
     int ret;
 
     if (!data->t44_message_count_address || !data->t5_message_processor_address) {
         return 0;
     }
+
+    int chg_before = gpio_pin_get_dt(&config->chg);
 
     /* T5 object size in the Object Table includes the 1-byte checksum.
      * In non-checksum mode (MSB of address = 0), the chip wraps its internal
@@ -141,6 +175,7 @@ static int mxt_report_data(const struct device *dev) {
         return 0;
     }
 
+    int chg_after = gpio_pin_get_dt(&config->chg);
     uint8_t count = buf[0];
     struct mxt_message msg = {0};
     memcpy(&msg, &buf[1], read_len);
@@ -148,7 +183,45 @@ static int mxt_report_data(const struct device *dev) {
     LOG_DBG("T44 count=%d, first rpt_id=%d", count, msg.report_id);
 
     if (count == 0 || msg.report_id == 0xFF || msg.report_id == 0x00) {
+        if (chg_before != 0) {
+            data->empty_irq_count++;
+            data->empty_irq_since_msg++;
+            if (data->empty_irq_since_msg <= 5) {
+                LOG_INF("DIAG empty read #%u: CHG %d->%d, T44=%d, T5=[%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x]",
+                        data->empty_irq_since_msg, chg_before, chg_after, count,
+                        buf[1], buf[2], buf[3], buf[4], buf[5],
+                        buf[6], buf[7], buf[8], buf[9], buf[10]);
+                if (count == 0 && msg.report_id != 0x00 && msg.report_id != 0xFF) {
+                    LOG_WRN("DIAG MISMATCH: T44 count=0 but T5 had rpt_id=%d!", msg.report_id);
+                }
+                if (data->empty_irq_since_msg <= 3) {
+                    uint8_t t5_direct[sizeof(struct mxt_message)] = {0};
+                    if (mxt_seq_read(dev, data->t5_message_processor_address, t5_direct, read_len) == 0) {
+                        LOG_INF("DIAG direct T5 read: [%02x %02x %02x %02x %02x %02x] (CHG=%d)",
+                                t5_direct[0], t5_direct[1], t5_direct[2],
+                                t5_direct[3], t5_direct[4], t5_direct[5],
+                                gpio_pin_get_dt(&config->chg));
+                    }
+                    if (data->t34_custom_address) {
+                        uint8_t t34_buf[16] = {0};
+                        if (mxt_seq_read(dev, data->t34_custom_address, t34_buf, sizeof(t34_buf)) == 0) {
+                            LOG_INF("DIAG T34[0..15]: %02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x",
+                                    t34_buf[0], t34_buf[1], t34_buf[2], t34_buf[3],
+                                    t34_buf[4], t34_buf[5], t34_buf[6], t34_buf[7],
+                                    t34_buf[8], t34_buf[9], t34_buf[10], t34_buf[11],
+                                    t34_buf[12], t34_buf[13], t34_buf[14], t34_buf[15]);
+                        }
+                    }
+                }
+            }
+        }
         return 0;
+    }
+
+    if (data->empty_irq_since_msg > 0) {
+        LOG_INF("DIAG: %u empty CHG reads occurred before batch (T44=%d, first_rpt=%d)",
+                data->empty_irq_since_msg, count, msg.report_id);
+        data->empty_irq_since_msg = 0;
     }
 
     uint16_t pending_fingers = 0;
@@ -260,13 +333,21 @@ static int mxt_load_object_table(const struct device *dev, struct mxt_informatio
             break;
         case 7:
             data->t7_powerconfig_address = addr;
+            data->t7_size = obj_table.size_minus_one + 1;
             break;
         case 8:
             data->t8_acquisitionconfig_address = addr;
+            data->t8_size = obj_table.size_minus_one + 1;
+            break;
+        case 18:
+            data->t18_commsconfig_address = addr;
             break;
         case 25:
             data->t25_self_test_address = addr;
             data->t25_self_test_report_id = report_id;
+            break;
+        case 34:
+            data->t34_custom_address = addr;
             break;
         case 37:
             data->t37_diagnostic_debug_address = addr;
@@ -285,12 +366,21 @@ static int mxt_load_object_table(const struct device *dev, struct mxt_informatio
             break;
         case 51:
             data->t51_custom_address = addr;
+            data->t51_size = obj_table.size_minus_one + 1;
             break;
         case 56:
             data->t56_proci_shieldless_address = addr;
             break;
         case 65:
             data->t65_proci_lensbending_address = addr;
+            break;
+        case 70:
+            data->t70_dynamicconfig_address = addr;
+            data->t70_size = obj_table.size_minus_one + 1;
+            data->t70_instances = obj_table.instances_minus_one + 1;
+            break;
+        case 72:
+            data->t72_noisesuppression_address = addr;
             break;
         case 80:
             data->t80_proci_retransmissioncompensation_address = addr;
@@ -299,6 +389,7 @@ static int mxt_load_object_table(const struct device *dev, struct mxt_informatio
             data->t100_multiple_touch_touchscreen_address = addr;
             data->t100_first_report_id = report_id;
             data->t100_size = obj_table.size_minus_one + 1;
+            data->t100_num_report_ids = obj_table.report_ids_per_instance;
             break;
         default:
             LOG_DBG("Unimplemented object type: %d", obj_table.type);
@@ -319,7 +410,10 @@ static int mxt_load_config(const struct device *dev) {
 
     if (data->t7_powerconfig_address && config->has_t7_config) {
         struct mxt_gen_powerconfig_t7 t7_conf = {0};
-        ret = mxt_seq_read(dev, data->t7_powerconfig_address, &t7_conf, sizeof(t7_conf));
+        uint8_t t7_len = (data->t7_size > 0 && data->t7_size <= sizeof(t7_conf))
+                             ? data->t7_size
+                             : sizeof(t7_conf);
+        ret = mxt_seq_read(dev, data->t7_powerconfig_address, &t7_conf, t7_len);
         if (ret == 0) {
             if (config->idle_acq_time > 0) {
                 t7_conf.idleacqint = config->idle_acq_time;
@@ -332,7 +426,7 @@ static int mxt_load_config(const struct device *dev) {
             }
             t7_conf.cfg |= (MXT_T7_CFG_ACTVPIPEEN | MXT_T7_CFG_IDLEPIPEEN);
 
-            ret = mxt_seq_write(dev, data->t7_powerconfig_address, &t7_conf, sizeof(t7_conf));
+            ret = mxt_seq_write(dev, data->t7_powerconfig_address, &t7_conf, t7_len);
             if (ret < 0) {
                 LOG_ERR("Failed to set T7 config: %d", ret);
                 return ret;
@@ -342,14 +436,53 @@ static int mxt_load_config(const struct device *dev) {
 
     if (data->t8_acquisitionconfig_address && config->has_charge_time) {
         struct mxt_gen_acquisitionconfig_t8 t8_conf = {0};
-        ret = mxt_seq_read(dev, data->t8_acquisitionconfig_address, &t8_conf, sizeof(t8_conf));
+        uint8_t t8_len = (data->t8_size > 0 && data->t8_size <= sizeof(t8_conf))
+                             ? data->t8_size
+                             : sizeof(t8_conf);
+        ret = mxt_seq_read(dev, data->t8_acquisitionconfig_address, &t8_conf, t8_len);
         if (ret == 0) {
             t8_conf.chrgtime = config->charge_time;
-            ret = mxt_seq_write(dev, data->t8_acquisitionconfig_address, &t8_conf, sizeof(t8_conf));
+            ret = mxt_seq_write(dev, data->t8_acquisitionconfig_address, &t8_conf, t8_len);
             if (ret < 0) {
                 LOG_ERR("Failed to set T8 config: %d", ret);
                 return ret;
             }
+        }
+    }
+
+    if (data->t18_commsconfig_address) {
+        uint8_t t18_buf[2] = {0};
+        if (mxt_seq_read(dev, data->t18_commsconfig_address, t18_buf, sizeof(t18_buf)) == 0) {
+            LOG_INF("DIAG T18 (0x%04x): ctrl=0x%02x (MODE=%d RETRIGEN=%d) cmd=0x%02x",
+                    data->t18_commsconfig_address, t18_buf[0],
+                    (t18_buf[0] & BIT(2)) ? 1 : 0, (t18_buf[0] & BIT(6)) ? 1 : 0, t18_buf[1]);
+        }
+    }
+
+    if (data->t70_dynamicconfig_address && data->t70_size >= 10) {
+        uint8_t enabled_t70 = 0;
+        for (uint8_t inst = 0; inst < data->t70_instances; inst++) {
+            uint8_t t70_buf[10] = {0};
+            uint16_t inst_addr = data->t70_dynamicconfig_address + (inst * data->t70_size);
+            if (mxt_seq_read(dev, inst_addr, t70_buf, sizeof(t70_buf)) == 0 && (t70_buf[0] & 0x01)) {
+                uint16_t evt = t70_buf[1] | ((t70_buf[2] & 0x0F) << 8);
+                uint16_t src = t70_buf[7] | (t70_buf[8] << 8);
+                LOG_INF("DIAG T70[%d] ENABLED: ctrl=0x%02x evt=%d(host=%d) target=T%d[%d]+%d len=%d src=%d altsrc=%d",
+                        inst, t70_buf[0], evt, (t70_buf[2] & 0x80) ? 1 : 0,
+                        t70_buf[3], t70_buf[5], t70_buf[6], t70_buf[9] + 1, src,
+                        (t70_buf[0] & BIT(2)) ? 1 : 0);
+                enabled_t70++;
+            }
+        }
+        LOG_INF("DIAG T70 scan complete: %d/%d instances enabled", enabled_t70, data->t70_instances);
+    }
+
+    if (data->t72_noisesuppression_address) {
+        uint8_t t72_buf[16] = {0};
+        if (mxt_seq_read(dev, data->t72_noisesuppression_address, t72_buf, sizeof(t72_buf)) == 0) {
+            LOG_INF("DIAG T72 (0x%04x): ctrl=0x%02x cfg1=0x%02x cfg2=0x%02x minnlthr=%d minthradj=0x%02x nlthrlim=%d",
+                    data->t72_noisesuppression_address, t72_buf[0], t72_buf[2], t72_buf[3],
+                    t72_buf[10], t72_buf[14], t72_buf[15]);
         }
     }
 
@@ -404,9 +537,20 @@ static int mxt_load_config(const struct device *dev) {
             return ret;
         }
 
-        LOG_INF("Initial T100: ctrl=0x%02x cfg1=0x%02x tcheventcfg=0x%02x numtch=%d tchthr=%d movhysti=%d movhystn=%d",
-                t100_conf.ctrl, t100_conf.cfg1, t100_conf.tcheventcfg, t100_conf.numtch,
-                t100_conf.tchthr, sys_le16_to_cpu(t100_conf.movhysti), sys_le16_to_cpu(t100_conf.movhystn));
+        LOG_INF("Initial T100 (len=%d, rpt_first=%d, rpt_cnt=%d): ctrl=0x%02x cfg1=0x%02x scraux=0x%02x tchaux=0x%02x tchevt=0x%02x numtch=%d",
+                t100_len, data->t100_first_report_id, data->t100_num_report_ids,
+                t100_conf.ctrl, t100_conf.cfg1, t100_conf.scraux, t100_conf.tchaux,
+                t100_conf.tcheventcfg, t100_conf.numtch);
+        LOG_INF("Initial T100 geom: X=%d..%d(clip=%d/%d rng=%d) Y=%d..%d(clip=%d/%d rng=%d)",
+                t100_conf.xorigin, t100_conf.xsize, (int8_t)t100_conf.xlocip, (int8_t)t100_conf.xhiclip,
+                sys_le16_to_cpu(t100_conf.xrange),
+                t100_conf.yorigin, t100_conf.ysize, (int8_t)t100_conf.ylocip, (int8_t)t100_conf.yhiclip,
+                sys_le16_to_cpu(t100_conf.yrange));
+        LOG_INF("Initial T100 sens/mov: gain=%d tchthr=%d tchhyst=%d intthr=%d jumplim=%d movfilt=0x%02x movsm=%d movpred=%d movhysti=%d movhystn=%d",
+                t100_conf.gain, t100_conf.tchthr, t100_conf.tchhyst, t100_conf.intthr,
+                t100_conf.jumplimit, t100_conf.movfilter, t100_conf.movsmooth, t100_conf.movpred,
+                sys_le16_to_cpu(t100_conf.movhysti), sys_le16_to_cpu(t100_conf.movhystn));
+        LOG_HEXDUMP_INF(&t100_conf, t100_len, "DIAG Raw T100");
 
         bool t100_modified = false;
 
@@ -506,12 +650,23 @@ static int mxt_init(const struct device *dev) {
         return -EIO;
     }
 
+    LOG_INF("maxtouch diag-v2 init: DT max_pts=%d rpt_cyc=%d swap=%d inv_x=%d inv_y=%d has_t7=%d has_chrg=%d",
+            config->max_touch_points, config->repeat_each_cycle, config->swap_xy,
+            config->invert_x, config->invert_y, config->has_t7_config, config->has_charge_time);
+
     struct mxt_information_block info = {0};
     ret = mxt_load_object_table(dev, &info);
     if (ret < 0) {
         LOG_ERR("Failed to load the object table: %d", ret);
         return -EIO;
     }
+
+    LOG_INF("DIAG info: fam=0x%02x var=0x%02x ver=0x%02x build=0x%02x mat=%dx%d objs=%d T44=0x%04x T5=0x%04x(sz=%d) T34=0x%04x T51=0x%04x(sz=%d)",
+            info.family_id, info.variant_id, info.version, info.build,
+            info.matrix_x_size, info.matrix_y_size, info.num_objects,
+            data->t44_message_count_address, data->t5_message_processor_address,
+            data->t5_max_message_size, data->t34_custom_address,
+            data->t51_custom_address, data->t51_size);
 
     gpio_pin_configure_dt(&config->chg, GPIO_INPUT);
     gpio_init_callback(&data->gpio_cb, mxt_gpio_cb, BIT(config->chg.pin));
@@ -546,6 +701,36 @@ static int mxt_init(const struct device *dev) {
             int processed = mxt_report_data(dev);
             if (gpio_pin_get_dt(&config->chg) == 0 && (processed > 0 || cal_wait_ms <= 160)) {
                 break;
+            }
+        }
+
+        /* Re-read key registers after calibration to detect if T70 reverted our settings */
+        if (data->t51_custom_address) {
+            uint8_t t51_all[13] = {0};
+            uint8_t t51_len = (data->t51_size > 0 && data->t51_size <= sizeof(t51_all))
+                                  ? data->t51_size
+                                  : sizeof(t51_all);
+            if (mxt_seq_read(dev, data->t51_custom_address, t51_all, t51_len) == 0) {
+                LOG_HEXDUMP_INF(t51_all, t51_len, "DIAG post-cal T51");
+            }
+        }
+        if (data->t7_powerconfig_address) {
+            uint8_t t7_now[7] = {0};
+            uint8_t t7_len = (data->t7_size > 0 && data->t7_size <= sizeof(t7_now)) ? data->t7_size : 5;
+            if (mxt_seq_read(dev, data->t7_powerconfig_address, t7_now, t7_len) == 0) {
+                LOG_INF("DIAG post-cal T7 (len=%d): idle=%d act=%d to=%d cfg=0x%02x cfg2=0x%02x",
+                        t7_len, t7_now[0], t7_now[1], t7_now[2], t7_now[3], t7_now[4]);
+            }
+        }
+        if (data->t100_multiple_touch_touchscreen_address) {
+            struct mxt_touch_multiscreen_t100 t100_now = {0};
+            uint8_t t100_len = (data->t100_size > 0 && data->t100_size <= sizeof(t100_now))
+                                   ? data->t100_size
+                                   : 62;
+            if (mxt_seq_read(dev, data->t100_multiple_touch_touchscreen_address, &t100_now, t100_len) == 0) {
+                LOG_INF("DIAG post-cal T100: ctrl=0x%02x cfg1=0x%02x tchevt=0x%02x numtch=%d movhysti=%d movhystn=%d",
+                        t100_now.ctrl, t100_now.cfg1, t100_now.tcheventcfg, t100_now.numtch,
+                        sys_le16_to_cpu(t100_now.movhysti), sys_le16_to_cpu(t100_now.movhystn));
             }
         }
     }

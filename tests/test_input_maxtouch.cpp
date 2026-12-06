@@ -274,6 +274,41 @@ TEST_F(MaxTouchTest, T100ConfigTriStatePreservesEnablesAndDisablesBits) {
     EXPECT_EQ(mxt_load_config(&dev), 0);
 }
 
+TEST_F(MaxTouchTest, T7ConfigClampsToObjectTableSize) {
+    data.t7_powerconfig_address = 0x048F;
+    data.t7_size = 5;
+    config.has_t7_config = true;
+    config.idle_acq_time = 10;
+    config.active_acq_time = 8;
+    config.active_to_idle_timeout = 20;
+
+    EXPECT_CALL(mock_i2c, write_read_dt(&config.bus, ::testing::_, ::testing::_, ::testing::_, 5))
+        .WillOnce(::testing::Invoke([](const struct i2c_dt_spec*, const void*, size_t, void *read_buf, size_t) {
+            uint8_t *t7 = static_cast<uint8_t*>(read_buf);
+            t7[0] = 5;
+            t7[1] = 5;
+            t7[2] = 20;
+            t7[3] = 0x40;
+            t7[4] = 0x00;
+            return 0;
+        }));
+
+    // Must write 2-byte addr + 5-byte T7 (7 bytes total), NOT 9 bytes overflowing into T8
+    EXPECT_CALL(mock_i2c, write_dt(&config.bus, ::testing::_, 7))
+        .WillOnce(::testing::Invoke([](const struct i2c_dt_spec*, const void *buf, size_t) {
+            const uint8_t *bytes = static_cast<const uint8_t*>(buf);
+            EXPECT_EQ(bytes[0], 0x8F);
+            EXPECT_EQ(bytes[1], 0x04);
+            EXPECT_EQ(bytes[2], 10);
+            EXPECT_EQ(bytes[3], 8);
+            EXPECT_EQ(bytes[4], 20);
+            EXPECT_EQ(bytes[5], 0x40 | MXT_T7_CFG_ACTVPIPEEN | MXT_T7_CFG_IDLEPIPEEN);
+            return 0;
+        }));
+
+    EXPECT_EQ(mxt_load_config(&dev), 0);
+}
+
 #if !defined(__ZEPHYR__)
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
