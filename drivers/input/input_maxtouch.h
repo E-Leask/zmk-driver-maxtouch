@@ -16,9 +16,7 @@ struct mxt_data {
     uint16_t t6_command_processor_address;
     uint16_t t7_powerconfig_address;
     uint16_t t8_acquisitionconfig_address;
-    uint16_t t18_commsconfig_address;
     uint16_t t25_self_test_address;
-    uint16_t t34_custom_address;
     uint16_t t37_diagnostic_debug_address;
     uint16_t t42_proci_touchsupression_address;
     uint16_t t44_message_count_address;
@@ -27,8 +25,6 @@ struct mxt_data {
     uint16_t t51_custom_address;
     uint16_t t56_proci_shieldless_address;
     uint16_t t65_proci_lensbending_address;
-    uint16_t t70_dynamicconfig_address;
-    uint16_t t72_noisesuppression_address;
     uint16_t t80_proci_retransmissioncompensation_address;
     uint16_t t100_multiple_touch_touchscreen_address;
 
@@ -36,22 +32,12 @@ struct mxt_data {
     uint16_t t25_self_test_report_id;
     uint16_t t100_first_report_id;
     uint16_t t100_size;
-    uint8_t t100_num_report_ids;
     uint8_t t7_size;
     uint8_t t8_size;
-    uint8_t t51_size;
-    uint8_t t70_size;
-    uint8_t t70_instances;
 
     int16_t prev_x[5];
     int16_t prev_y[5];
     bool finger_active[5];
-
-    uint32_t empty_irq_count;
-    uint32_t empty_irq_since_msg;
-    uint32_t t100_msg_count;
-    uint32_t rel_emit_count;
-    bool post_touch_diag_done;
 };
 
 struct mxt_config {

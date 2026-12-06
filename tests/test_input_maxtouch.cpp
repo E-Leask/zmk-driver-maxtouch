@@ -250,8 +250,6 @@ TEST_F(MaxTouchTest, ReportDataProcessesValidT5MessageWhenT44CountIsZero) {
     EXPECT_EQ(mxt_report_data(&dev), 1);
     EXPECT_EQ(data.prev_x[0], 1074);
     EXPECT_EQ(data.prev_y[0], 607);
-    EXPECT_EQ(data.t100_msg_count, 1u);
-    EXPECT_EQ(data.rel_emit_count, 1u);
 
     // Subsequent empty read (T44=0, T5 report_id=0xFF) must still return 0
     EXPECT_EQ(mxt_report_data(&dev), 0);
