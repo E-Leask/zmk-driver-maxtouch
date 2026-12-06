@@ -182,7 +182,11 @@ static int mxt_report_data(const struct device *dev) {
 
     LOG_DBG("T44 count=%d, first rpt_id=%d", count, msg.report_id);
 
-    if (count == 0 || msg.report_id == 0xFF || msg.report_id == 0x00) {
+    /* On some firmware (e.g. DualSense mXT144U), T44 reports 0 when exactly 1
+     * message is queued even though T5 returns a valid report_id and clears CHG.
+     * Treat the read as empty only when T5's report_id is invalid (0x00 or 0xFF).
+     */
+    if (msg.report_id == 0xFF || msg.report_id == 0x00) {
         if (chg_before != 0) {
             data->empty_irq_count++;
             data->empty_irq_since_msg++;
@@ -191,9 +195,6 @@ static int mxt_report_data(const struct device *dev) {
                         data->empty_irq_since_msg, chg_before, chg_after, count,
                         buf[1], buf[2], buf[3], buf[4], buf[5],
                         buf[6], buf[7], buf[8], buf[9], buf[10]);
-                if (count == 0 && msg.report_id != 0x00 && msg.report_id != 0xFF) {
-                    LOG_WRN("DIAG MISMATCH: T44 count=0 but T5 had rpt_id=%d!", msg.report_id);
-                }
                 if (data->empty_irq_since_msg <= 3) {
                     uint8_t t5_direct[sizeof(struct mxt_message)] = {0};
                     if (mxt_seq_read(dev, data->t5_message_processor_address, t5_direct, read_len) == 0) {

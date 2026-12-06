@@ -218,6 +218,45 @@ TEST_F(MaxTouchTest, ReportDataProcessesMessagesThroughT44AndT5) {
     EXPECT_EQ(processed, 2);
 }
 
+TEST_F(MaxTouchTest, ReportDataProcessesValidT5MessageWhenT44CountIsZero) {
+    data.t44_message_count_address = 0x0158;
+    data.t5_message_processor_address = 0x0159;
+    data.t5_max_message_size = 11;
+    data.t100_first_report_id = 44;
+    config.max_touch_points = 5;
+
+    // Simulate finger 0 already active at (1218, 662)
+    data.finger_active[0] = true;
+    data.prev_x[0] = 1218;
+    data.prev_y[0] = 662;
+
+    // Hardware capture: T44=0, T5=[2e 91 32 04 5f 02 f0 00 00 00] (rpt=46, MOVE to X=1074, Y=607)
+    EXPECT_CALL(mock_i2c, write_read_dt(&config.bus, ::testing::_, ::testing::_, ::testing::_, 11))
+        .WillOnce(::testing::Invoke([](const struct i2c_dt_spec*, const void*, size_t, void *read_buf, size_t) {
+            static const uint8_t frame[11] = {
+                0x00, 0x2e, 0x91, 0x32, 0x04, 0x5f, 0x02, 0xf0, 0x00, 0x00, 0x00
+            };
+            memcpy(read_buf, frame, sizeof(frame));
+            return 0;
+        }))
+        .WillOnce(::testing::Invoke([](const struct i2c_dt_spec*, const void*, size_t, void *read_buf, size_t) {
+            uint8_t *buf = static_cast<uint8_t*>(read_buf);
+            memset(buf, 0, 11);
+            buf[0] = 0x00;
+            buf[1] = 0xFF; // Empty T5 marker
+            return 0;
+        }));
+
+    EXPECT_EQ(mxt_report_data(&dev), 1);
+    EXPECT_EQ(data.prev_x[0], 1074);
+    EXPECT_EQ(data.prev_y[0], 607);
+    EXPECT_EQ(data.t100_msg_count, 1u);
+    EXPECT_EQ(data.rel_emit_count, 1u);
+
+    // Subsequent empty read (T44=0, T5 report_id=0xFF) must still return 0
+    EXPECT_EQ(mxt_report_data(&dev), 0);
+}
+
 TEST_F(MaxTouchTest, T100ConfigTriStatePreservesEnablesAndDisablesBits) {
     data.t100_multiple_touch_touchscreen_address = 0x06B4;
     data.t100_size = 62;
